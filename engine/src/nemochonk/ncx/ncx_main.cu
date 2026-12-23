@@ -3834,46 +3834,52 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint3
     return scan(false);
 }
 
-// Heat-density victim selection (lowest heat / slab_bytes among unprotected hot slots, tie-broken by LRU).
+// Heat-density victim selection (lowest miss-cost-weighted heat / slab_bytes among unprotected hot slots,
+// tie-broken by preferring RAM-backed slots over HOME_PACK slots, then LRU).
 int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
-    auto scan = [&](bool skip_homeless) -> int {
-        int best = -1, best_any = -1;
-        double bs = 1e30, bs_any = 1e30;
-        uint64_t bl = ~0ull, bl_any = ~0ull;
-        for (int s = 0; s < tier.nhot_active; ++s) {
-            if (protect[(size_t)s]) continue;
-            if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
-            const uint32_t cap = tier.slot_cap[(size_t)s];
-            if (cap < need) continue;
-            const int gv = tier.slot_g[(size_t)s];
-            if (skip_homeless && gv >= 0 && source_home(gv) == HOME_PACK) continue;
-            const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
-            const uint64_t lu = tier.last[(size_t)s];
-            if (cap == need) {
-                if (sc < bs || (sc == bs && lu < bl)) { bs = sc; bl = lu; best = s; }
-            } else {
-                if (sc < bs_any || (sc == bs_any && lu < bl_any)) { bs_any = sc; bl_any = lu; best_any = s; }
+    static const double hw_env = std::getenv("NCX_HOMELESS_WEIGHT") ? std::atof(std::getenv("NCX_HOMELESS_WEIGHT")) : 6.0;
+    const double hw = keep_homeless ? std::max(1.0, hw_env) : 1.0;
+    int best = -1, best_any = -1;
+    double bs = 1e30, bs_any = 1e30;
+    int bhm = 2, bhm_any = 2;
+    uint64_t bl = ~0ull, bl_any = ~0ull;
+    for (int s = 0; s < tier.nhot_active; ++s) {
+        if (protect[(size_t)s]) continue;
+        if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
+        const uint32_t cap = tier.slot_cap[(size_t)s];
+        if (cap < need) continue;
+        const int gv = tier.slot_g[(size_t)s];
+        const int hm = (keep_homeless && gv >= 0 && source_home(gv) == HOME_PACK) ? 1 : 0;
+        const double w = hm ? hw : 1.0;
+        const double sc = gv < 0 ? -1.0 : w * (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
+        const uint64_t lu = tier.last[(size_t)s];
+        if (cap == need) {
+            if (sc < bs || (sc == bs && (hm < bhm || (hm == bhm && lu < bl)))) {
+                bs = sc; bhm = hm; bl = lu; best = s;
+            }
+        } else {
+            if (sc < bs_any || (sc == bs_any && (hm < bhm_any || (hm == bhm_any && lu < bl_any)))) {
+                bs_any = sc; bhm_any = hm; bl_any = lu; best_any = s;
             }
         }
-        return best >= 0 ? best : best_any;
-    };
-    if (keep_homeless) {
-        const int v = scan(true);
-        if (v >= 0) return v;
     }
-    return scan(false);
+    return best >= 0 ? best : best_any;
 }
 
 // Async background VRAM promotion on stc (zero current-token stall): promotes CPU-computed misses whose
-// decayed heat-density beats the coldest unprotected VRAM hot slot by admit_margin.
+// miss-cost-weighted heat-density beats the coldest unprotected VRAM hot slot by admit_margin.
 void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect) {
     if (!async_promo || promo_budget <= 0 || candidates.empty() || tier.nhot_active <= 0 || !stc) return;
+    static const double hw_env = std::getenv("NCX_HOMELESS_WEIGHT") ? std::atof(std::getenv("NCX_HOMELESS_WEIGHT")) : 6.0;
+    const double hw = keep_homeless ? std::max(1.0, hw_env) : 1.0;
     const int base_g = l.moe_slot * NEXP;
     std::vector<int> ranked = candidates;
     std::sort(ranked.begin(), ranked.end(), [&](int a, int b) {
         const int ga = base_g + a, gb = base_g + b;
-        const double da = (double)tier.heat[(size_t)ga] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)ga].bytes);
-        const double db = (double)tier.heat[(size_t)gb] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gb].bytes);
+        const double wa = (source_home(ga) == HOME_PACK) ? hw : 1.0;
+        const double wb = (source_home(gb) == HOME_PACK) ? hw : 1.0;
+        const double da = wa * (double)tier.heat[(size_t)ga] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)ga].bytes);
+        const double db = wb * (double)tier.heat[(size_t)gb] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gb].bytes);
         return da > db;
     });
     int admitted = 0;
@@ -3888,8 +3894,10 @@ void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, 
         if (s < 0) continue;
         const int gv = tier.slot_g[(size_t)s];
         if (gv >= 0) {
-            const double dg = (double)tier.heat[(size_t)g] / (double)std::max<uint32_t>(1u, bytes_g);
-            const double dv = (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
+            const double wg = (source_home(g) == HOME_PACK) ? hw : 1.0;
+            const double wv = (source_home(gv) == HOME_PACK) ? hw : 1.0;
+            const double dg = wg * (double)tier.heat[(size_t)g] / (double)std::max<uint32_t>(1u, bytes_g);
+            const double dv = wv * (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
             if (dg <= dv * (double)admit_margin) continue;
         }
         protect[(size_t)s] = 1;
@@ -4199,8 +4207,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 const int gv = tier.slot_g[(size_t)s];
                 const int ss = tier.nhot + (int)pp.tmp_scratch.size();
                 if (gv >= 0 && ss < tier.nslots) {
-                    const double dg = (double)tier.heat[(size_t)g] / (double)std::max<uint32_t>(1u, bytes_g);
-                    const double dv = (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
+                    static const double hw_env = std::getenv("NCX_HOMELESS_WEIGHT") ? std::atof(std::getenv("NCX_HOMELESS_WEIGHT")) : 6.0;
+                    const double hw = keep_homeless ? std::max(1.0, hw_env) : 1.0;
+                    const double wg = (source_home(g) == HOME_PACK) ? hw : 1.0;
+                    const double wv = (source_home(gv) == HOME_PACK) ? hw : 1.0;
+                    const double dg = wg * (double)tier.heat[(size_t)g] / (double)std::max<uint32_t>(1u, bytes_g);
+                    const double dv = wv * (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
                     if (dg <= dv * (double)admit_margin) {
                         fetch_expert(g, ss, stc);
                         tier.res[(size_t)g] = ss;
@@ -4295,8 +4307,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 const int gv = tier.slot_g[(size_t)s];
                 const int ss = tier.nhot + (int)tmp_sc.size();
                 if (gv >= 0 && ss < tier.nslots) {
-                    const double dg = (double)tier.heat[(size_t)g] / (double)std::max<uint32_t>(1u, bytes_g);
-                    const double dv = (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
+                    static const double hw_env = std::getenv("NCX_HOMELESS_WEIGHT") ? std::atof(std::getenv("NCX_HOMELESS_WEIGHT")) : 6.0;
+                    const double hw = keep_homeless ? std::max(1.0, hw_env) : 1.0;
+                    const double wg = (source_home(g) == HOME_PACK) ? hw : 1.0;
+                    const double wv = (source_home(gv) == HOME_PACK) ? hw : 1.0;
+                    const double dg = wg * (double)tier.heat[(size_t)g] / (double)std::max<uint32_t>(1u, bytes_g);
+                    const double dv = wv * (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
                     if (dg <= dv * (double)admit_margin) {
                         fetch_expert(g, ss, cc ? stc : st);
                         tier.res[(size_t)g] = ss;
