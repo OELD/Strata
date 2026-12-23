@@ -1,0 +1,58 @@
+name: Build Patched strata-nemochonk (sm_86)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ncx:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Minimal CUDA 13.0.2
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '13.0.2'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "crt", "nvvm", "nvptxcompiler", "cublas", "cublas_dev"]'
+
+      - name: Configure Standalone NemoChonk (sm_86 only)
+        shell: pwsh
+        run: |
+          cmake -G Ninja `
+            -S engine/src/nemochonk `
+            -B build-ncx `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CUDA_ARCHITECTURES=86 `
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared `
+            -DCMAKE_CXX_FLAGS="/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR" `
+            -DCMAKE_CUDA_FLAGS="-Xcompiler /D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR"
+
+      - name: Build ncx target
+        shell: pwsh
+        run: |
+          cmake --build build-ncx --target ncx -j 4
+
+      - name: Stage binary
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem build-ncx -Recurse -Filter "ncx.exe" | Select-Object -First 1
+          if (-not $exe) {
+            $exe = Get-ChildItem build-ncx -Recurse -Filter "strata-nemochonk.exe" | Select-Object -First 1
+          }
+          if (-not $exe) { throw "Built executable not found in build-ncx" }
+          Copy-Item $exe.FullName "strata-nemochonk-patched.exe"
+          Get-Item "strata-nemochonk-patched.exe" | Format-List Name, Length
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-nemochonk-sm86-patched
+          path: strata-nemochonk-patched.exe
+          if-no-files-found: error
