@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "ncx_pack.hpp"
 
 #include <algorithm>
@@ -211,14 +213,42 @@ static uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); retu
 // Windows: ReadFile with an explicit offset (OVERLAPPED on a synchronous handle), VirtualAlloc for the anonymous Section 1 buffer,
 // CreateFileMapping / MapViewOfFile for the read-only view of the pack.
 bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
+    static const bool win_async = !std::getenv("NCX_WIN_ASYNC_IO") || std::atoi(std::getenv("NCX_WIN_ASYNC_IO")) != 0;
     uint8_t* d = (uint8_t*)dst;
+    if (!win_async) {
+        while (n > 0) {
+            const DWORD want = (DWORD)std::min<uint64_t>(n, 1ull << 30);
+            OVERLAPPED ov = {};
+            ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
+            ov.OffsetHigh = (DWORD)(off >> 32);
+            DWORD got = 0;
+            if (!::ReadFile((HANDLE)win_file, d, want, &got, &ov) || got == 0) return false;
+            d += got;
+            off += got;
+            n -= got;
+        }
+        return true;
+    }
+    struct TlsEvent {
+        HANDLE h = nullptr;
+        TlsEvent() { h = ::CreateEventA(nullptr, TRUE, FALSE, nullptr); }
+        ~TlsEvent() { if (h) ::CloseHandle(h); }
+    };
+    thread_local TlsEvent tls_ev;
+    if (!tls_ev.h) return false;
     while (n > 0) {
         const DWORD want = (DWORD)std::min<uint64_t>(n, 1ull << 30);
         OVERLAPPED ov = {};
         ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
         ov.OffsetHigh = (DWORD)(off >> 32);
+        ov.hEvent = tls_ev.h;
+        ::ResetEvent(tls_ev.h);
         DWORD got = 0;
-        if (!::ReadFile((HANDLE)win_file, d, want, &got, &ov) || got == 0) return false;
+        if (!::ReadFile((HANDLE)win_file, d, want, &got, &ov)) {
+            if (::GetLastError() != ERROR_IO_PENDING) return false;
+            if (!::GetOverlappedResult((HANDLE)win_file, &ov, &got, TRUE)) return false;
+        }
+        if (got == 0) return false;
         d += got;
         off += got;
         n -= got;
@@ -309,9 +339,15 @@ bool Pack::open(const std::string& p, std::string& err) {
     close();
     path = p;
 #if defined(_WIN32)
+    static const bool win_async = !std::getenv("NCX_WIN_ASYNC_IO") || std::atoi(std::getenv("NCX_WIN_ASYNC_IO")) != 0;
+    const DWORD open_flags = win_async
+        ? (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS)
+        : (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN);
     HANDLE hf = ::CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        open_flags, nullptr);
     if (hf == INVALID_HANDLE_VALUE) { err = "cannot open " + p; return false; }
+    std::fprintf(stderr, "[ncx-patch] Windows file handle: %s\n",
+                 win_async ? "OVERLAPPED + RANDOM_ACCESS" : "stock sync SEQUENTIAL_SCAN");
     win_file = hf;
     LARGE_INTEGER li;
     if (!::GetFileSizeEx(hf, &li)) { err = "stat failed"; return false; }

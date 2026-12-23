@@ -3517,7 +3517,7 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
     static const int decode_qd = [] {
         const char* v = std::getenv("NCX_DECODE_QD");
         int q = v ? std::atoi(v) : 4;
-        std::fprintf(stderr, "[ncx-patch] parallel decode QD=%d (0=sequential)\n", q);
+        std::fprintf(stderr, "[ncx-patch] parallel decode QD=%d (0=sequential, pool on >=2 cold misses)\n", q);
         return q;
     }();
     std::vector<void*> dsts;
@@ -3565,7 +3565,8 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
         flush_pinned();
         return;
     }
-    if (decode_qd <= 1 || (np_idx.size() == 1 && dsts.empty()) || !ensure_stage()) {
+    // Never wake worker threads for a single cold miss: kick off async pinned DMA first, then read inline.
+    if (decode_qd <= 1 || np_idx.size() <= 1 || !ensure_stage()) {
         flush_pinned();
         for (int idx : np_idx) fetch_expert(gs[idx], slots[idx], cs);
         return;
